@@ -809,7 +809,7 @@ namespace TodayGmail
             return target;
         }
 
-        // ---------- Context menu (AC 5) ----------
+        // ---------- Context menu (flat only — BWUI DESIGN.md §6.3 forbids submenus) ----------
 
         protected override void AddMenuItems(ContextMenu menu)
         {
@@ -818,55 +818,23 @@ namespace TodayGmail
             if (accounts.Count > 0)
             {
                 menu.Items.Add(new Separator());
-                var filterRoot = new MenuItem { Header = Text.T("계정별 라벨 필터", "Account label filters") };
                 foreach (var acc in accounts)
                 {
                     var capturedAcc = acc;
-                    var accMenu = new MenuItem { Header = capturedAcc.Email };
-
-                    var labels = capturedAcc.Labels.Count > 0 ? capturedAcc.Labels : DefaultFallbackLabels();
-                    bool addedSep = false;
-                    foreach (var lbl in labels)
-                    {
-                        if (!lbl.IsSystem && !addedSep)
-                        {
-                            accMenu.Items.Add(new Separator());
-                            addedSep = true;
-                        }
-                        var lid = lbl.Id;
-                        bool isSel = capturedAcc.SelectedLabels.Contains(lid);
-                        var mi = new MenuItem
-                        {
-                            Header = lbl.Name,
-                            IsCheckable = true,
-                            IsChecked = isSel,
-                            StaysOpenOnClick = true
-                        };
-                        mi.Click += (s, e) =>
-                        {
-                            if (!mi.IsChecked && capturedAcc.SelectedLabels.Count <= 1 && capturedAcc.SelectedLabels.Contains(lid))
-                            {
-                                mi.IsChecked = true;
-                                return;
-                            }
-                            ToggleAccountLabel(capturedAcc, lid, mi.IsChecked);
-                        };
-                        accMenu.Items.Add(mi);
-                    }
-
-                    accMenu.Items.Add(new Separator());
-                    accMenu.Items.Add(Item(Text.T("라벨 목록 새로고침", "Refresh label list"), () =>
-                    {
-                        capturedAcc.LabelsAtUtc = DateTime.MinValue;
-                        TriggerSync(true);
-                    }));
-                    accMenu.Items.Add(Item(Text.T("이 계정 제거", "Remove account"), () => RemoveAccount(capturedAcc)));
-                    filterRoot.Items.Add(accMenu);
+                    int cnt = capturedAcc.SelectedLabels.Count;
+                    string labelText = Text.T(
+                        "라벨 필터: " + capturedAcc.Email + " (" + cnt + "개)…",
+                        "Label filter: " + capturedAcc.Email + " (" + cnt + ")…");
+                    menu.Items.Add(Item(labelText, () => OpenLabelFilterDialog(capturedAcc)));
                 }
-                menu.Items.Add(filterRoot);
             }
 
             menu.Items.Add(Item(Text.T("Google 계정 추가…", "Add Google account…"), BeginAddAccount));
+            foreach (var acc in accounts)
+            {
+                var capturedAcc = acc;
+                menu.Items.Add(Item(Text.T("계정 제거: ", "Remove account: ") + capturedAcc.Email, () => RemoveAccount(capturedAcc)));
+            }
             if (string.IsNullOrEmpty(OAuthConfig.ClientId))
                 menu.Items.Add(Item(Text.T("OAuth 클라이언트 파일 선택…", "Choose OAuth client file…"), ChooseOAuthClientFile));
 
@@ -886,22 +854,136 @@ namespace TodayGmail
                 Render();
             }));
 
-            var intervalMenu = new MenuItem { Header = Text.T("동기화 간격", "Sync interval") };
+            string intervalLabel = intervalSeconds < 60
+                ? Text.T("동기화 간격: " + intervalSeconds + "초", "Sync interval: " + intervalSeconds + "s")
+                : Text.T("동기화 간격: " + (intervalSeconds / 60) + "분", "Sync interval: " + (intervalSeconds / 60) + " min");
+            menu.Items.Add(Item(intervalLabel, CycleSyncInterval));
+        }
+
+        void CycleSyncInterval()
+        {
             int[] choices = { 30, 60, 180, 300 };
-            foreach (int sec in choices)
+            int idx = Array.IndexOf(choices, intervalSeconds);
+            intervalSeconds = choices[(idx + 1) % choices.Length];
+            Settings.Set("interval_sec", intervalSeconds.ToString());
+            ApplyPollInterval();
+        }
+
+        void OpenLabelFilterDialog(Account acc)
+        {
+            var p = Theme.Current;
+            var accent = p.Accent(AccentL, AccentD);
+            var dlg = new Window
             {
-                int captured = sec;
-                string label = sec < 60
-                    ? Text.T(sec + "초", sec + "s")
-                    : Text.T((sec / 60) + "분", (sec / 60) + " min");
-                intervalMenu.Items.Add(Check(label, intervalSeconds == captured, on =>
+                Title = Text.T("라벨 필터 — ", "Label filter — ") + acc.Email,
+                Width = 340,
+                Height = 440,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen,
+                ResizeMode = ResizeMode.NoResize,
+                Background = Ui.Br(p.Surface),
+                Foreground = Ui.Br(p.TextPrimary),
+                FontFamily = new FontFamily(Tokens.FontFamily),
+                Topmost = true
+            };
+
+            var root = new DockPanel { Margin = new Thickness(16), LastChildFill = true };
+
+            // Header
+            var hdr = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+            hdr.Children.Add(Ui.Text(Text.T("표시할 라벨 선택", "Select labels to show"), TextStyle.Title, p.TextPrimary));
+            var sub = Ui.Text(acc.Email, TextStyle.Caption, p.TextSecondary);
+            sub.Margin = new Thickness(0, 2, 0, 0);
+            hdr.Children.Add(sub);
+            DockPanel.SetDock(hdr, Dock.Top);
+            root.Children.Add(hdr);
+
+            // Footer buttons
+            var foot = new DockPanel { Margin = new Thickness(0, 12, 0, 0), LastChildFill = false };
+            var checkBoxes = new List<KeyValuePair<string, CheckBox>>();
+
+            var refreshBtn = Ui.TextButton(Text.T("라벨 새로고침", "Refresh labels"), () =>
+            {
+                acc.LabelsAtUtc = DateTime.MinValue;
+                if (oauthClient != null)
                 {
-                    intervalSeconds = captured;
-                    Settings.Set("interval_sec", captured.ToString());
-                    ApplyPollInterval();
-                }));
+                    try
+                    {
+                        string tok = GoogleAuth.EnsureAccessToken(oauthClient, acc);
+                        acc.Labels = GmailApi.FetchLabels(tok);
+                        acc.LabelsAtUtc = DateTime.UtcNow;
+                    }
+                    catch { }
+                }
+                dlg.Close();
+                OpenLabelFilterDialog(acc);
+            });
+            DockPanel.SetDock(refreshBtn, Dock.Left);
+            foot.Children.Add(refreshBtn);
+
+            var saveBtn = Ui.TextButton(Text.T("적용", "Apply"), () =>
+            {
+                var next = new List<string>();
+                foreach (var kv in checkBoxes)
+                {
+                    if (kv.Value.IsChecked == true) next.Add(kv.Key);
+                }
+                if (next.Count == 0) next.Add("INBOX");
+                acc.SelectedLabels = next;
+                acc.ForceFullSync = true;
+                pageIndex = 0;
+                AccountStore.Save(accountsPath, accounts);
+                dlg.Close();
+                TriggerSync(true);
+            });
+            saveBtn.Background = Ui.Br(accent);
+            var saveText = saveBtn.Child as TextBlock;
+            if (saveText != null) saveText.Foreground = Ui.Br(p.IsDark ? p.Surface : Colors.White);
+            DockPanel.SetDock(saveBtn, Dock.Right);
+            foot.Children.Add(saveBtn);
+
+            DockPanel.SetDock(foot, Dock.Bottom);
+            root.Children.Add(foot);
+
+            // Scrollable label checklist
+            var listPanel = new StackPanel();
+            var labels = acc.Labels.Count > 0 ? acc.Labels : DefaultFallbackLabels();
+            bool addedSep = false;
+            foreach (var lbl in labels)
+            {
+                if (!lbl.IsSystem && !addedSep)
+                {
+                    listPanel.Children.Add(Ui.Divider());
+                    addedSep = true;
+                }
+                var cb = new CheckBox
+                {
+                    IsChecked = acc.SelectedLabels.Contains(lbl.Id),
+                    Foreground = Ui.Br(p.TextPrimary),
+                    FontSize = 13,
+                    Margin = new Thickness(0, 4, 0, 4),
+                    VerticalContentAlignment = VerticalAlignment.Center
+                };
+                if (!lbl.IsSystem && !string.IsNullOrEmpty(lbl.BgHex))
+                {
+                    cb.Content = BuildLabelPill(new LabelBadge { Name = lbl.Name, BgHex = lbl.BgHex, TextHex = lbl.TextHex }, p);
+                }
+                else
+                {
+                    cb.Content = lbl.Name;
+                }
+                checkBoxes.Add(new KeyValuePair<string, CheckBox>(lbl.Id, cb));
+                listPanel.Children.Add(cb);
             }
-            menu.Items.Add(intervalMenu);
+
+            var scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Content = listPanel
+            };
+            root.Children.Add(scroll);
+
+            dlg.Content = root;
+            dlg.ShowDialog();
         }
 
         static List<GmailLabel> DefaultFallbackLabels()
