@@ -1,0 +1,56 @@
+# Builds TodayGmail.exe on a Windows runner when a tag like v0.1.0 is pushed, then publishes a
+# GitHub release with TodayGmail.exe and its .sha256 for BWUI / BWHub auto-updates.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  VERSION_FILE: VERSION
+  BUILD: ./build.ps1
+  FILES: bin/TodayGmail.exe
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check version
+        shell: pwsh
+        run: |
+          $v = (Get-Content $env:VERSION_FILE).Trim()
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "$env:VERSION_FILE says $v but the tag is $env:GITHUB_REF_NAME" }
+
+      - name: Write optional OAuth client
+        shell: pwsh
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: |
+          if ($env:GOOGLE_CLIENT_ID) {
+            @{ installed = @{ client_id = $env:GOOGLE_CLIENT_ID; client_secret = $env:GOOGLE_CLIENT_SECRET } } |
+              ConvertTo-Json | Set-Content oauth-client.json -Encoding utf8
+          }
+
+      - name: Build
+        shell: pwsh
+        run: Invoke-Expression $env:BUILD
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = $env:FILES -split ' '
+          $assets = @()
+          foreach ($f in $files) {
+            $hash = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "$hash  $(Split-Path $f -Leaf)" | Out-File "$f.sha256" -Encoding ascii -NoNewline
+            $assets += $f, "$f.sha256"
+          }
+          gh release create $env:GITHUB_REF_NAME @assets --title $env:GITHUB_REF_NAME --generate-notes

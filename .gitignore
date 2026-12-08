@@ -1,0 +1,4 @@
+﻿bin/
+oauth-client.json
+*.user
+*.suo
