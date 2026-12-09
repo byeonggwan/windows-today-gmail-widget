@@ -586,9 +586,25 @@ namespace TodayGmail
                 GmailMessage existing;
                 if (acc.CacheDate == localDay && acc.TodayCache.TryGetValue(mid, out existing))
                 {
-                    existing.AccountIndex = accountIndex;
-                    existing.DisplayLabels = PickDisplayLabels(existing.LabelIds, labelMap);
-                    nextCache[mid] = existing;
+                    try
+                    {
+                        var minObj = Json.Parse(Get(token, "/messages/" + Uri.EscapeDataString(mid) + "?format=minimal&fields=labelIds"));
+                        var freshLbls = ReadLabelSet(minObj);
+                        if (!freshLbls.Contains("TRASH") && !freshLbls.Contains("SPAM"))
+                        {
+                            existing.LabelIds = freshLbls;
+                            existing.IsUnread = freshLbls.Contains("UNREAD");
+                            existing.AccountIndex = accountIndex;
+                            existing.DisplayLabels = PickDisplayLabels(freshLbls, labelMap);
+                            nextCache[mid] = existing;
+                        }
+                    }
+                    catch
+                    {
+                        existing.AccountIndex = accountIndex;
+                        existing.DisplayLabels = PickDisplayLabels(existing.LabelIds, labelMap);
+                        nextCache[mid] = existing;
+                    }
                     continue;
                 }
                 try

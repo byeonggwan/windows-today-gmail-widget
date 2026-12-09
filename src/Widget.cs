@@ -138,6 +138,7 @@ namespace TodayGmail
         DispatcherTimer pollTimer;
         DispatcherTimer midnightTimer;
         DispatcherTimer pageResetTimer;
+        DispatcherTimer clickConfirmTimer;
 
         public GmailWidget() : base(Id, Text.T("오늘 메일", "Today Gmail"))
         {
@@ -146,7 +147,7 @@ namespace TodayGmail
 
             accountsPath = System.IO.Path.Combine(Settings.Dir, "accounts.json");
             clientPath = System.IO.Path.Combine(Settings.Dir, "oauth-client.json");
-            unreadOnly = Settings.Get("unread_only", "false") == "true";
+            unreadOnly = Settings.Get("unread_only", "true") == "true";
             cleanSubjects = Settings.Get("clean_subjects", "true") != "false";
             customPrefixes = ParsePrefixes(Settings.Get("strip_prefixes", ""));
             int parsed;
@@ -179,6 +180,13 @@ namespace TodayGmail
                 if (pageIndex != 0) { pageIndex = 0; Render(); }
             };
 
+            clickConfirmTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(8) };
+            clickConfirmTimer.Tick += (s, e) =>
+            {
+                clickConfirmTimer.Stop();
+                TriggerSync(false);
+            };
+
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
             Closed += (s, e) =>
             {
@@ -186,6 +194,7 @@ namespace TodayGmail
                 if (pollTimer != null) pollTimer.Stop();
                 if (midnightTimer != null) midnightTimer.Stop();
                 if (pageResetTimer != null) pageResetTimer.Stop();
+                if (clickConfirmTimer != null) clickConfirmTimer.Stop();
             };
 
             Render();
@@ -702,7 +711,7 @@ namespace TodayGmail
                 clipBox.Children.Add(subj);
                 line.Children.Add(clipBox);
 
-                var row = Ui.ListRow(line, 28, accName, () => OpenUrl(m.WebUrl));
+                var row = Ui.ListRow(line, 28, accName, () => OpenMessage(m));
                 row.ToolTip = tooltip;
                 row.MouseEnter += (s, e) => Ticker.Start(subj, clipBox);
                 row.MouseLeave += (s, e) => Ticker.Stop(subj);
@@ -745,7 +754,7 @@ namespace TodayGmail
             subjClip.Children.Add(subjEl);
             box.Children.Add(subjClip);
 
-            var row2 = Ui.ListRow(box, 44, accName, () => OpenUrl(m.WebUrl));
+            var row2 = Ui.ListRow(box, 44, accName, () => OpenMessage(m));
             row2.ToolTip = tooltip;
             row2.MouseEnter += (s, e) => Ticker.Start(subjEl, subjClip);
             row2.MouseLeave += (s, e) => Ticker.Stop(subjEl);
@@ -1036,6 +1045,41 @@ namespace TodayGmail
                 ? "https://mail.google.com/mail/u/?authuser=" + Uri.EscapeDataString(accounts[0].Email) + "#search/newer_than%3A1d"
                 : "https://mail.google.com/";
             OpenUrl(url);
+        }
+
+        void OpenMessage(GmailMessage m)
+        {
+            OpenUrl(m.WebUrl);
+            if (App.IsSnapshot) return;
+
+            // Optimistically mark the clicked thread as read so the widget reacts immediately,
+            // then confirm against Gmail's server state 8 seconds later via delta sync.
+            bool changed = false;
+            foreach (var acc in accounts)
+            {
+                if (!string.Equals(acc.Email, m.AccountEmail, StringComparison.OrdinalIgnoreCase)) continue;
+                foreach (var cached in acc.TodayCache.Values)
+                {
+                    if ((cached.ThreadId == m.ThreadId || cached.Id == m.Id) && cached.IsUnread)
+                    {
+                        cached.IsUnread = false;
+                        cached.LabelIds.Remove("UNREAD");
+                        changed = true;
+                    }
+                }
+            }
+            if (changed)
+            {
+                visibleMessages = GmailApi.CollectToday(accounts, unreadOnly);
+                int totalPages = Math.Max(1, (visibleMessages.Count + PageSize - 1) / PageSize);
+                if (pageIndex >= totalPages) pageIndex = totalPages - 1;
+                Render();
+            }
+            if (clickConfirmTimer != null)
+            {
+                clickConfirmTimer.Stop();
+                clickConfirmTimer.Start();
+            }
         }
 
         static void OpenUrl(string url)
